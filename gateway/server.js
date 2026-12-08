@@ -2,37 +2,64 @@ import express from "express";
 import { createProxyMiddleware } from "http-proxy-middleware";
 import { loggingMiddleware } from "./middleware.js";
 import metrics from "./metrics.js";
+import registry from "./serverRegistry.js";
+import { startHealthChecker } from "./healthChecker.js";
 
 const app = express();
 
 app.use(loggingMiddleware);
 
+// Metrics endpoint
 app.get("/api/metrics", (req, res) => {
   res.json(metrics.getMetrics());
 });
 
-const userServiceProxies = [
-  createProxyMiddleware({
-    target: "http://localhost:3001",
-    changeOrigin: true,
-  }),
+// Create proxies dynamically
+const userServiceProxies = new Map();
 
-  createProxyMiddleware({
-    target: "http://localhost:3002",
-    changeOrigin: true,
-  }),
-];
+for (const server of registry.servers) {
+  userServiceProxies.set(
+    server.id,
+    createProxyMiddleware({
+      target: server.url,
+      changeOrigin: true,
+    }),
+  );
+}
 
+// Round Robin Load Balancer
 let currentIndex = 0;
 
 app.use("/", (req, res, next) => {
-  const selectedProxy = userServiceProxies[currentIndex];
+  // Get only healthy servers
+  const healthyServers = registry.getHealthyServers();
 
-  currentIndex = (currentIndex + 1) % userServiceProxies.length;
+  // Check whether any healthy server exists
+  if (healthyServers.length === 0) {
+    return res.status(503).json({
+      error: "No healthy backend servers available",
+    });
+  }
 
-  selectedProxy(req, res, next);
+  // Select server
+  const selectedServer = healthyServers[currentIndex];
+
+  // Update index
+  currentIndex = (currentIndex + 1) % healthyServers.length;
+
+  console.log(`Routing request to ${selectedServer.id}`);
+
+  // Get corresponding proxy
+  const proxy = userServiceProxies.get(selectedServer.id);
+
+  // Forward request
+  proxy(req, res, next);
 });
 
+// Start health checker
+startHealthChecker();
+
+// Start gateway
 app.listen(8080, () => {
   console.log("Sentinel Gateway running on port 8080");
 });
